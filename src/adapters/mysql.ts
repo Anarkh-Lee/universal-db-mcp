@@ -7,6 +7,7 @@
  */
 
 import mysql from 'mysql2/promise';
+import type { ExecuteValues } from 'mysql2';
 import type {
   DbAdapter,
   QueryResult,
@@ -113,7 +114,9 @@ export class MySQLAdapter implements DbAdapter {
     const startTime = Date.now();
 
     try {
-      const [rows, fields] = await this.withRetry(() => this.pool!.execute(query, params));
+      const [rows, fields] = await this.withRetry(() =>
+        this.pool!.execute(query, params as ExecuteValues | undefined)
+      );
       const executionTime = Date.now() - startTime;
 
       // 处理不同类型的查询结果

@@ -1,13 +1,14 @@
 /**
  * OceanBase 数据库适配器
  * 使用 mysql2 驱动实现 DbAdapter 接口
- * OceanBase 兼容 MySQL 协议
+ * 支持 OceanBase MySQL 和 Oracle 两种兼容模式
  *
  * 性能优化：使用批量查询获取 Schema 信息，避免 N+1 查询问题
  * 连接管理：使用连接池 + TCP Keep-Alive + 断线自动重试，确保长连接稳定性
  */
 
 import mysql from 'mysql2/promise';
+import type { ExecuteValues } from 'mysql2';
 import type {
   DbAdapter,
   QueryResult,
@@ -22,6 +23,7 @@ import { isWriteOperation as checkWriteOperation } from '../utils/safety.js';
 
 export class OceanBaseAdapter implements DbAdapter {
   private pool: mysql.Pool | null = null;
+  private oracleMode = false;
   private config: {
     host: string;
     port: number;
@@ -63,28 +65,86 @@ export class OceanBaseAdapter implements DbAdapter {
   }
 
   /**
+   * 创建 OceanBase 连接池
+   */
+  private createPool(database?: string): mysql.Pool {
+    return mysql.createPool({
+      host: this.config.host,
+      port: this.config.port,
+      user: this.config.user,
+      password: this.config.password,
+      database,
+      multipleStatements: false,
+      waitForConnections: true,
+      connectionLimit: 3,
+      maxIdle: 1,
+      idleTimeout: 60000,
+      enableKeepAlive: true,
+      keepAliveInitialDelay: 30000,
+    });
+  }
+
+  /**
+   * 探测当前租户的兼容模式
+   */
+  private async detectCompatibilityMode(): Promise<void> {
+    try {
+      const [rows] = await this.pool!.query(
+        "SELECT SYS_CONTEXT('USERENV','CURRENT_SCHEMA') AS CURRENT_SCHEMA FROM DUAL"
+      );
+      this.oracleMode = Boolean((rows as any[])[0]?.CURRENT_SCHEMA);
+    } catch (error) {
+      if (this.isConnectionError(error)) {
+        throw error;
+      }
+      this.oracleMode = false;
+    }
+  }
+
+  /**
+   * 初始化连接池并执行探活及兼容模式检测
+   */
+  private async initializePool(database?: string): Promise<void> {
+    this.pool = this.createPool(database);
+    await this.pool.query('SELECT 1 FROM DUAL');
+    await this.detectCompatibilityMode();
+  }
+
+  /**
+   * 关闭当前连接池
+   */
+  private async closePool(): Promise<void> {
+    if (this.pool) {
+      await this.pool.end();
+      this.pool = null;
+    }
+  }
+
+  /**
    * 连接到 OceanBase 数据库
    */
   async connect(): Promise<void> {
     try {
-      this.pool = mysql.createPool({
-        host: this.config.host,
-        port: this.config.port,
-        user: this.config.user,
-        password: this.config.password,
-        database: this.config.database,
-        multipleStatements: false,
-        waitForConnections: true,
-        connectionLimit: 3,
-        maxIdle: 1,
-        idleTimeout: 60000,
-        enableKeepAlive: true,
-        keepAliveInitialDelay: 30000,
-      });
+      try {
+        await this.initializePool(this.config.database);
+      } catch (error) {
+        const canRetryWithoutDatabase =
+          Boolean(this.config.database) && (error as any)?.code === 'ER_BAD_DB_ERROR';
 
-      // 测试连接
-      await this.pool.query('SELECT 1');
+        if (!canRetryWithoutDatabase) {
+          throw error;
+        }
+
+        // Oracle 模式没有 MySQL database 概念，去掉 database 后重试并确认租户模式
+        await this.closePool();
+        await this.initializePool();
+
+        if (!this.oracleMode) {
+          throw error;
+        }
+      }
     } catch (error) {
+      await this.closePool();
       throw new Error(
         `OceanBase 连接失败: ${error instanceof Error ? error.message : String(error)}`
       );
@@ -95,10 +155,8 @@ export class OceanBaseAdapter implements DbAdapter {
    * 断开数据库连接
    */
   async disconnect(): Promise<void> {
-    if (this.pool) {
-      await this.pool.end();
-      this.pool = null;
-    }
+    await this.closePool();
+    this.oracleMode = false;
   }
 
   /**
@@ -112,7 +170,9 @@ export class OceanBaseAdapter implements DbAdapter {
     const startTime = Date.now();
 
     try {
-      const [rows, fields] = await this.withRetry(() => this.pool!.execute(query, params));
+      const [rows, fields] = await this.withRetry(() =>
+        this.pool!.execute(query, params as ExecuteValues | undefined)
+      );
       const executionTime = Date.now() - startTime;
 
       // 处理不同类型的查询结果
@@ -165,6 +225,10 @@ export class OceanBaseAdapter implements DbAdapter {
    * 获取数据库结构信息的实际实现
    */
   private async _getSchemaImpl(): Promise<SchemaInfo> {
+    if (this.oracleMode) {
+      return this.getOracleSchema();
+    }
+
     // 获取数据库版本
     const [versionRows] = await this.pool!.query('SELECT VERSION() as version');
     const version = (versionRows as any[])[0]?.version || 'unknown';
@@ -242,6 +306,118 @@ export class OceanBaseAdapter implements DbAdapter {
 
     // 在内存中组装数据
     return this.assembleSchema(databaseName, version, allColumns, allIndexes, allStats, allForeignKeys);
+  }
+
+  /**
+   * 获取 Oracle 兼容租户的数据库结构
+   */
+  private async getOracleSchema(): Promise<SchemaInfo> {
+    const [versionRows] = await this.pool!.query(
+      'SELECT BANNER AS VERSION FROM V$VERSION WHERE ROWNUM = 1'
+    );
+    const version =
+      (versionRows as any[])[0]?.VERSION || (versionRows as any[])[0]?.version || 'unknown';
+
+    const [userRows] = await this.pool!.query('SELECT USER AS DB FROM DUAL');
+    const databaseName =
+      (userRows as any[])[0]?.DB ||
+      (userRows as any[])[0]?.db ||
+      this.config.user ||
+      'unknown';
+
+    const [allColumns] = await this.pool!.query(`
+      SELECT
+        c.TABLE_NAME,
+        c.COLUMN_NAME,
+        CASE
+          WHEN c.DATA_TYPE IN ('CHAR', 'VARCHAR2', 'NCHAR', 'NVARCHAR2', 'RAW')
+            THEN c.DATA_TYPE || '(' || c.DATA_LENGTH || ')'
+          WHEN c.DATA_TYPE = 'NUMBER' AND c.DATA_PRECISION IS NOT NULL
+            THEN c.DATA_TYPE || '(' || c.DATA_PRECISION ||
+              CASE WHEN c.DATA_SCALE IS NOT NULL THEN ',' || c.DATA_SCALE ELSE '' END || ')'
+          ELSE c.DATA_TYPE
+        END AS COLUMN_TYPE,
+        CASE c.NULLABLE WHEN 'Y' THEN 'YES' ELSE 'NO' END AS IS_NULLABLE,
+        c.DATA_DEFAULT AS COLUMN_DEFAULT,
+        CASE WHEN pk.COLUMN_NAME IS NOT NULL THEN 'PRI' ELSE '' END AS COLUMN_KEY,
+        cc.COMMENTS AS COLUMN_COMMENT,
+        c.COLUMN_ID AS ORDINAL_POSITION
+      FROM USER_TAB_COLUMNS c
+      LEFT JOIN USER_COL_COMMENTS cc
+        ON c.TABLE_NAME = cc.TABLE_NAME AND c.COLUMN_NAME = cc.COLUMN_NAME
+      LEFT JOIN (
+        SELECT cols.TABLE_NAME, cols.COLUMN_NAME
+        FROM USER_CONSTRAINTS cons
+        JOIN USER_CONS_COLUMNS cols ON cons.CONSTRAINT_NAME = cols.CONSTRAINT_NAME
+        WHERE cons.CONSTRAINT_TYPE = 'P'
+      ) pk ON c.TABLE_NAME = pk.TABLE_NAME AND c.COLUMN_NAME = pk.COLUMN_NAME
+      ORDER BY c.TABLE_NAME, c.COLUMN_ID
+    `) as [mysql.RowDataPacket[], mysql.FieldPacket[]];
+
+    const [allIndexes] = await this.pool!.query(`
+      SELECT
+        i.TABLE_NAME,
+        i.INDEX_NAME,
+        ic.COLUMN_NAME,
+        CASE i.UNIQUENESS WHEN 'UNIQUE' THEN 0 ELSE 1 END AS NON_UNIQUE,
+        ic.COLUMN_POSITION AS SEQ_IN_INDEX
+      FROM USER_INDEXES i
+      JOIN USER_IND_COLUMNS ic ON i.INDEX_NAME = ic.INDEX_NAME
+      WHERE NOT EXISTS (
+        SELECT 1
+        FROM USER_CONSTRAINTS cons
+        WHERE cons.CONSTRAINT_TYPE = 'P' AND cons.INDEX_NAME = i.INDEX_NAME
+      )
+      ORDER BY i.TABLE_NAME, i.INDEX_NAME, ic.COLUMN_POSITION
+    `) as [mysql.RowDataPacket[], mysql.FieldPacket[]];
+
+    const [allStats] = await this.pool!.query(`
+      SELECT
+        t.TABLE_NAME,
+        t.NUM_ROWS AS TABLE_ROWS,
+        c.COMMENTS AS TABLE_COMMENT
+      FROM USER_TABLES t
+      LEFT JOIN USER_TAB_COMMENTS c ON t.TABLE_NAME = c.TABLE_NAME
+    `) as [mysql.RowDataPacket[], mysql.FieldPacket[]];
+
+    let allForeignKeys: mysql.RowDataPacket[] = [];
+    try {
+      const [fkRows] = await this.pool!.query(`
+        SELECT
+          cons.TABLE_NAME,
+          cons.CONSTRAINT_NAME,
+          cols.COLUMN_NAME,
+          ref_cons.TABLE_NAME AS REFERENCED_TABLE_NAME,
+          ref_cols.COLUMN_NAME AS REFERENCED_COLUMN_NAME,
+          cols.POSITION AS ORDINAL_POSITION,
+          cons.DELETE_RULE,
+          NULL AS UPDATE_RULE
+        FROM USER_CONSTRAINTS cons
+        JOIN USER_CONS_COLUMNS cols ON cons.CONSTRAINT_NAME = cols.CONSTRAINT_NAME
+        JOIN USER_CONSTRAINTS ref_cons
+          ON cons.R_CONSTRAINT_NAME = ref_cons.CONSTRAINT_NAME
+        JOIN USER_CONS_COLUMNS ref_cols
+          ON ref_cons.CONSTRAINT_NAME = ref_cols.CONSTRAINT_NAME
+          AND cols.POSITION = ref_cols.POSITION
+        WHERE cons.CONSTRAINT_TYPE = 'R'
+        ORDER BY cons.TABLE_NAME, cons.CONSTRAINT_NAME, cols.POSITION
+      `) as [mysql.RowDataPacket[], mysql.FieldPacket[]];
+      allForeignKeys = fkRows;
+    } catch (error) {
+      console.error(
+        '获取外键信息失败，跳过:',
+        error instanceof Error ? error.message : String(error)
+      );
+    }
+
+    return this.assembleSchema(
+      databaseName,
+      version,
+      allColumns,
+      allIndexes,
+      allStats,
+      allForeignKeys
+    );
   }
 
   /**
